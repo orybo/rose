@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>для тебя:</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #020103;
+      color: #f6f0f4;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .title {
+      position: fixed;
+      top: max(28px, env(safe-area-inset-top));
+      left: 0;
+      right: 0;
+      text-align: center;
+      font-size: clamp(17px, 3vw, 23px);
+      font-weight: 400;
+      letter-spacing: 0.03em;
+      color: rgba(255, 244, 250, 0.94);
+      z-index: 3;
+      pointer-events: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <div class="title" id="caption">для тебя:</div>
+  <canvas id="scene"></canvas>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const RAW_TEXT = (params.get("text") || "для тебя").trim().replace(/:+$/, "") || "для тебя";
+    const TITLE_TEXT = params.get("text") ? params.get("text").trim() : "для тебя:";
+    document.title = TITLE_TEXT;
+    document.getElementById("caption").textContent = TITLE_TEXT;
+
+    const WORD = RAW_TEXT + " ";
+    const CYCLE = 15.0;
+    const DISSOLVE_START = 10.6;
+
+    const PETAL_COUNT = 24;
+    const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+
+    const canvas = document.getElementById("scene");
+    const glowCanvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    const gctx = glowCanvas.getContext("2d");
+
+    let dpr = 1;
+    let width = 0;
+    let height = 0;
+    let cellW = 7;
+    let cellH = 10;
+    let cols = 92;
+    let rows = 56;
+
+    let zbuf = new Float32Array(0);
+    let shadeBuf = new Float32Array(0);
+    let crestBuf = new Float32Array(0);
+    let charBuf = [];
+    let prevPoints = [];
+    let particles = [];
+    let dissolved = false;
+
+    function clamp(x, a, b) {
+      return x < a ? a : x > b ? b : x;
+    }
+
+    function ease(x) {
+      const t = clamp(x, 0, 1);
+      return t * t * (3 - 2 * t);
+    }
+
+    function rosePetalPoint(pIdx, u, v, bloom) {
+      const f = pIdx / (PETAL_COUNT - 1);
+      const theta0 = pIdx * GOLDEN_ANGLE;
+
+      const angularSpan = (0.62 + 0.56 * Math.pow(f, 0.72)) * (0.78 + 0.22 * bloom);
+      const uShape = Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.78));
+      const theta = theta0 + v * angularSpan * (0.34 + 0.66 * uShape);
+
+      const tipPoint = Math.exp(-v * v * 4.2);
+      const wave = 0.045 * Math.cos(v * Math.PI * 1.5) * Math.pow(u, 2.0);
+
+      const openFactor = 0.22 + 0.78 * bloom;
+      const phi = (0.14 + 1.08 * Math.pow(f, 0.88)) * openFactor;
+
+      const recurve = Math.pow(Math.max(0, u - 0.54) / 0.46, 2.05) * (0.12 + 0.28 * f) * (0.55 + 0.45 * tipPoint);
+
+      const baseR = 0.045 + 0.56 * Math.pow(f, 0.92);
+      const petalLen = 0.28 + 0.64 * Math.pow(f, 0.76);
+      const cupIn = -0.095 * (1 - v * v) * Math.sin(Math.PI * u) * (0.4 + 0.6 * f);
+
+      const r = baseR + petalLen * u * Math.sin(phi) + recurve + cupIn + wave;
+      const y = (0.36 * (1 - f * 0.85)) + petalLen * u * Math.cos(phi) - recurve * 0.62 + 0.04 * tipPoint * u;
+
+      return [r * Math.cos(theta), y, r * Math.sin(theta)];
+    }
+
+    function colorForCell(shadeVal, crestVal, alpha) {
+      const cavity = Math.pow(clamp(shadeVal, 0, 1), 1.45);
+      const ridge = Math.pow(clamp(crestVal, 0, 1), 1.25);
+      const v = clamp(cavity * 0.58 + ridge * 0.78, 0.0, 1.0);
+      const hot = Math.pow(Math.max(0, v - 0.58) / 0.42, 1.35);
+
+      const r = Math.round(clamp(30 + 225 * Math.pow(v, 0.66), 0, 255));
+      const g = Math.round(clamp(2 + 88 * Math.pow(v, 2.05) + 152 * hot, 0, 255));
+      const b = Math.round(clamp(16 + 98 * Math.pow(v, 1.2) + 98 * hot, 0, 255));
+      return `rgba(${r},${g},${b},${alpha})`;
+    }
+
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      glowCanvas.width = Math.max(1, Math.floor(width * 0.5));
+      glowCanvas.height = Math.max(1, Math.floor(height * 0.5));
+
+      const minDim = Math.min(width, height);
+      cellH = clamp(Math.round(minDim / 64), 7, 11);
+      cellW = Math.max(4, Math.round(cellH * 0.60));
+      cols = Math.max(68, Math.floor((width * 0.92) / cellW));
+      rows = Math.max(42, Math.floor((height * 0.74) / cellH));
+
+      const total = cols * rows;
+      zbuf = new Float32Array(total);
+      shadeBuf = new Float32Array(total);
+      crestBuf = new Float32Array(total);
+      charBuf = new Array(total);
+    }
+
+    function project(p, yaw) {
+      const cy = Math.cos(yaw);
+      const sy = Math.sin(yaw);
+      const rx = p[0] * cy + p[2] * sy;
+      const rz = -p[0] * sy + p[2] * cy;
+
+      const pitch = 1.02;
+      const cp = Math.cos(pitch);
+      const sp = Math.sin(pitch);
+      const ry = p[1] * cp - rz * sp;
+      const depth = -(p[1] * sp + rz * cp) + 3.1;
+
+      const persp = 2.85 / depth;
+      const scale = Math.min(cols * cellW * 0.42, rows * cellH * 0.42) * persp;
+      const sx = width * 0.5 + rx * scale;
+      const syScreen = height * 0.53 - ry * scale;
+
+      const gx = Math.round((sx - (width - cols * cellW) * 0.5) / cellW);
+      const gy = Math.round((syScreen - (height - rows * cellH) * 0.5) / cellH);
+      return { gx, gy, depth };
+    }
+
+    function spawnParticles() {
+      particles = [];
+      for (const pt of prevPoints) {
+        if (Math.random() > 0.38) continue;
+        const a = Math.random() * Math.PI * 2;
+        const spd = 16 + Math.random() * 64;
+        particles.push({
+          x: pt.x,
+          y: pt.y,
+          vx: Math.cos(a) * spd,
+          vy: Math.sin(a) * spd - 14,
+          phase: Math.random() * Math.PI * 2,
+          ch: pt.ch,
+          s: pt.s,
+          c: pt.c,
+          life: 1.0,
+          decay: 0.24 + Math.random() * 0.36
+        });
+      }
+    }
+
+    let startMs = performance.now();
+    let lastMs = startMs;
+
+    function frame(now) {
+      const dt = Math.min(0.05, (now - lastMs) / 1000);
+      lastMs = now;
+      const t = ((now - startMs) / 1000) % CYCLE;
+
+      ctx.fillStyle = "#020103";
+      ctx.fillRect(0, 0, width, height);
+
+      const offsetX = Math.round((width - cols * cellW) * 0.5);
+      const offsetY = Math.round((height - rows * cellH) * 0.5);
+      const fontSpec = `700 ${cellH}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+
+      if (t < DISSOLVE_START) {
+        dissolved = false;
+        const bloom = ease((t - 0.3) / 4.2);
+        const yaw = t * 0.40;
+        const alphaIn = ease(t / 0.75);
+
+        zbuf.fill(Infinity);
+        shadeBuf.fill(0);
+        crestBuf.fill(0);
+        charBuf.fill("");
+
+        const uSteps = 32;
+        const vSteps = 27;
+
+        for (let pIdx = 0; pIdx < PETAL_COUNT; pIdx++) {
+          const f = pIdx / (PETAL_COUNT - 1);
+          for (let iu = 1; iu <= uSteps; iu++) {
+            const u = iu / uSteps;
+            for (let iv = 0; iv < vSteps; iv++) {
+              const v = (iv / (vSteps - 1)) * 2 - 1;
+              const p = rosePetalPoint(pIdx, u, v, bloom);
+              const { gx, gy, depth } = project(p, yaw);
+              if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) continue;
+              const idx = gy * cols + gx;
+              if (depth >= zbuf[idx]) continue;
+
+              const baseAO = Math.pow(u, 1.9) * (0.38 + 0.62 * f);
+              const topEdge = Math.pow(Math.max(0, (u - 0.68) / 0.32), 1.75);
+              const sideEdge = Math.pow(Math.abs(v), 4.2) * 0.45 * u;
+              const crest = clamp(topEdge + sideEdge, 0, 1);
+
+              zbuf[idx] = depth;
+              shadeBuf[idx] = clamp(baseAO, 0, 1);
+              crestBuf[idx] = crest;
+              charBuf[idx] = WORD[(gx + gy * 3) % WORD.length];
+            }
+          }
+        }
+
+        gctx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
+        prevPoints = [];
+
+        for (let gy = 0; gy < rows; gy++) {
+          for (let gx = 0; gx < cols; gx++) {
+            const idx = gy * cols + gx;
+            const ch = charBuf[idx];
+            if (!ch || ch === " ") continue;
+            const s = shadeBuf[idx];
+            const c = crestBuf[idx];
+            if (s < 0.09 && c < 0.12) continue;
+
+            const px = Math.round(offsetX + gx * cellW);
+            const py = Math.round(offsetY + gy * cellH);
+            if (c > 0.56) {
+              gctx.fillStyle = `rgba(255, 68, 145, ${0.34 * c * alphaIn})`;
+              gctx.fillRect(px * 0.5 - 1, py * 0.5 - 1, 2.2, 2.2);
+            }
+            prevPoints.push({ x: px, y: py, ch, s, c });
+          }
+        }
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 0.28;
+        ctx.filter = "blur(4px)";
+        ctx.drawImage(glowCanvas, 0, 0, width, height);
+        ctx.restore();
+
+        ctx.font = fontSpec;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "center";
+        for (const pt of prevPoints) {
+          ctx.fillStyle = colorForCell(pt.s, pt.c, alphaIn);
+          ctx.fillText(pt.ch, pt.x, pt.y);
+        }
+      } else {
+        if (!dissolved) {
+          dissolved = true;
+          spawnParticles();
+        }
+        ctx.font = fontSpec;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "center";
+        for (const p of particles) {
+          p.x += p.vx * dt;
+          p.y += (Math.sin(t * 3 + p.phase) * 18 + p.vy) * dt;
+          p.vx *= 0.985;
+          p.vy *= 0.985;
+          p.life -= p.decay * dt;
+          if (p.life <= 0) continue;
+          ctx.fillStyle = colorForCell(p.s, p.c, clamp(p.life, 0, 1));
+          ctx.fillText(p.ch, Math.round(p.x), Math.round(p.y));
+        }
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    window.addEventListener("resize", resize);
+    resize();
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
